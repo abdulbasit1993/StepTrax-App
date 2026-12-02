@@ -1,5 +1,8 @@
 package com.steptrax
 
+import android.app.Activity
+import android.net.Uri
+import com.facebook.react.bridge.ActivityEventListener
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -15,7 +18,7 @@ import com.facebook.react.module.annotations.ReactModule
 
 @ReactModule(name = StepCounterModule.NAME)
 class StepCounterModule(private val reactContext: ReactApplicationContext) :
-    NativeStepCounterSpec(reactContext) {
+    NativeStepCounterSpec(reactContext), ActivityEventListener {
 
     private val sensorManager =
         reactContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -24,8 +27,13 @@ class StepCounterModule(private val reactContext: ReactApplicationContext) :
 
     private val busListener: (StepSnapshot) -> Unit = { emit(it) }
 
+    private var pendingExportPromise: Promise? = null
+    private var pendingExportJson: String? = null
+    private var pendingImportPromise: Promise? = null
+
     init {
         StepBus.listener = busListener
+        reactContext.addActivityEventListener(this)
     }
 
     override fun getName() = NAME
@@ -105,9 +113,136 @@ class StepCounterModule(private val reactContext: ReactApplicationContext) :
         prefs.edit().putString(key, value).apply()
     }
 
+    override fun exportBackup(suggestedName: String, jsonContent: String, promise: Promise) {
+        val activity = reactContext.currentActivity
+        if (activity == null) {
+            promise.reject("E_NO_ACTIVITY", "No active screen available to open file picker.")
+            return
+        }
+        if (pendingExportPromise != null || pendingImportPromise != null) {
+            promise.reject("E_BUSY", "Another file operation is already in progress.")
+            return
+        }
+
+        pendingExportPromise = promise
+        pendingExportJson = jsonContent
+
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, suggestedName)
+        }
+        try {
+            activity.startActivityForResult(intent, REQ_EXPORT_BACKUP)
+        } catch (e: Exception) {
+            pendingExportPromise = null
+            pendingExportJson = null
+            promise.reject("E_PICKER", e.message ?: "Could not open save dialog.", e)
+        }
+    }
+
+    override fun importBackup(promise: Promise) {
+        val activity = reactContext.currentActivity
+        if (activity == null) {
+            promise.reject("E_NO_ACTIVITY", "No active screen available to open file picker.")
+            return
+        }
+        if (pendingExportPromise != null || pendingImportPromise != null) {
+            promise.reject("E_BUSY", "Another file operation is already in progress.")
+            return
+        }
+
+        pendingImportPromise = promise
+
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Use */* + EXTRA_MIME_TYPES because some Android file managers tag .json as octet-stream
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf("application/json", "text/plain", "application/octet-stream"),
+            )
+        }
+        try {
+            activity.startActivityForResult(intent, REQ_IMPORT_BACKUP)
+        } catch (e: Exception) {
+            pendingImportPromise = null
+            promise.reject("E_PICKER", e.message ?: "Could not open file picker.", e)
+        }
+    }
+
+    override fun onActivityResult(
+        activity: Activity,
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ) {
+        when (requestCode) {
+            REQ_EXPORT_BACKUP -> {
+                val promise = pendingExportPromise
+                val json = pendingExportJson
+                pendingExportPromise = null
+                pendingExportJson = null
+                if (promise == null) return
+
+                if (resultCode != Activity.RESULT_OK || data?.data == null || json == null) {
+                    promise.resolve(false) // User cancelled
+                    return
+                }
+                writeUriText(data.data!!, json, promise)
+            }
+            REQ_IMPORT_BACKUP -> {
+                val promise = pendingImportPromise
+                pendingImportPromise = null
+                if (promise == null) return
+
+                if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                    promise.resolve("") // User cancelled
+                    return
+                }
+                readUriText(data.data!!, promise)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        // No-op
+    }
+
+    private fun writeUriText(uri: Uri, content: String, promise: Promise) {
+        try {
+            reactContext.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: run {
+                promise.reject("E_WRITE", "Could not open output stream for selected file.")
+                return
+            }
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("E_WRITE", e.message ?: "Failed to write backup file.", e)
+        }
+    }
+
+    private fun readUriText(uri: Uri, promise: Promise) {
+        try {
+            val text = reactContext.contentResolver.openInputStream(uri)?.use { input ->
+                input.bufferedReader(Charsets.UTF_8).readText()
+            }
+            if (text == null) {
+                promise.reject("E_READ", "Could not open selected file.")
+                return
+            }
+            promise.resolve(text)
+        } catch (e: Exception) {
+            promise.reject("E_READ", e.message ?: "Failed to read backup file.", e)
+        }
+    }
+
     override fun invalidate() {
         // Do NOT stop the service here. The service must outlive the React host.
         if (StepBus.listener === busListener) StepBus.listener = null
+        reactContext.removeActivityEventListener(this)
         super.invalidate()
     }
 
@@ -122,5 +257,7 @@ class StepCounterModule(private val reactContext: ReactApplicationContext) :
 
     companion object {
         const val NAME = "NativeStepCounter"
+        private const val REQ_EXPORT_BACKUP = 4101
+        private const val REQ_IMPORT_BACKUP = 4102
     }
 }
