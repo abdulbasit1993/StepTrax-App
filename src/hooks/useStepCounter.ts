@@ -5,7 +5,9 @@ import {
   ActiveSession,
   getDateKey,
   loadStepData,
+  parseAndMergeBackup,
   saveStepData,
+  serializeBackup,
   StepData,
   WalkSession,
 } from '../storage';
@@ -344,6 +346,47 @@ export function useStepCounter() {
     setStatus(prev => (prev === 'running' ? 'running' : 'idle'));
   }, [persist, status]);
 
+  const exportData = useCallback(async (): Promise<boolean> => {
+    const fileName = `steptrax-backup-${getDateKey()}.json`;
+    const json = serializeBackup(dataRef.current);
+    return NativeStepCounter.exportBackup(fileName, json);
+  }, []);
+
+  const importData = useCallback(async (): Promise<{
+    cancelled: boolean;
+    addedDays: number;
+    addedSessions: number;
+  }> => {
+    const raw = await NativeStepCounter.importBackup();
+    if (!raw) {
+      return { cancelled: true, addedDays: 0, addedSessions: 0 };
+    }
+
+    const { merged, addedDays, addedSessions } = parseAndMergeBackup(
+      raw,
+      dataRef.current,
+    );
+
+    const todayKey = getDateKey();
+    const prevToday = dataRef.current.daily[todayKey] ?? 0;
+    const nextToday = merged.daily[todayKey] ?? 0;
+
+    persist(merged);
+
+    // If the foreground service is running and today's total increased,
+    // restart the service with the new `todaySteps` so native state stays in sync.
+    if (statusRef.current === 'running' && nextToday > prevToday) {
+      NativeStepCounter.pause();
+      await NativeStepCounter.start(
+        stepsRef.current,
+        nextToday,
+        available === 'ACCELEROMETER',
+      );
+    }
+
+    return { cancelled: false, addedDays, addedSessions };
+  }, [available, persist]);
+
   return {
     steps,
     todaySteps,
@@ -355,5 +398,7 @@ export function useStepCounter() {
     start,
     pause,
     reset,
+    exportData,
+    importData,
   };
 }

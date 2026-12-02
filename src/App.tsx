@@ -97,7 +97,13 @@ function Shell() {
               ),
             }}
           >
-            {() => <SettingsScreen source={counter.source} />}
+            {() => (
+              <SettingsScreen
+                source={counter.source}
+                onExport={counter.exportData}
+                onImport={counter.importData}
+              />
+            )}
           </Tab.Screen>
         </Tab.Navigator>
       </NavigationContainer>

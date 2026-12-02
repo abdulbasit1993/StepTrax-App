@@ -26,6 +26,9 @@ export interface Spec extends TurboModule {
   getItem(key: string): Promise<string>;
   setItem(key: string, value: string): void;
 
+  exportBackup(suggestedName: string, jsonContent: string): Promise<boolean>;
+  importBackup(): Promise<string>;
+
   readonly onStepUpdate: CodegenTypes.EventEmitter<StepEvent>;
 }
 
